@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout
 # =============================================================================
 
 SSH_HOST = "ad7768"
-REMOTE_STREAM_CMD = "python3 /root/control_stream_source.py"
+REMOTE_STREAM_CMD = "python3 /root/control_monitor_client_v1.py"
 
 # Raw recording path is independent of the control stream.
 REMOTE_RECORD_DAEMON = "/root/ad7768_recordd_v6"
@@ -196,7 +196,7 @@ class SSHControlStream:
     One persistent SSH session.
 
     Board:
-        FPGA -> IIO DMA -> /root/control_stream_source.py
+        FPGA -> IIO DMA -> /root/control_monitor_client_v1.py
 
     PC:
         this background thread continuously drains SSH stdout.
