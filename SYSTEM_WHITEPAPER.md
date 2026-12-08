@@ -1,8 +1,8 @@
 # ZedBoard–AD7768-4 계측 및 FPGA 제어 시스템 기술 백서
 
-- 기준 버전: **2026-12-02 실기 검증 기준 (Control Stream 56B / Control Recorder v2)**
+- 기준 버전: **2026-12-08 문서 기준 (12-07 실기 검증 / AI Offset / Control Stream 56B / Control Recorder v3)**
 - 대상: 개발자, 실험 운용자, 데이터 분석자, 시스템 유지보수 담당자
-- 관련 문서: [UI 운용 매뉴얼](UI_USER_MANUAL.md), [Spill 복구 및 HDF5 변환 매뉴얼](SPILL_AND_DATA_CONVERSION.md)
+- 관련 문서: [FPGA 및 PS 빌드·배포](BUILD_AND_DEPLOY.md), [UI 운용 매뉴얼](UI_USER_MANUAL.md), [Spill 복구 및 HDF5 변환 매뉴얼](SPILL_AND_DATA_CONVERSION.md)
 - 범위: PL/PS/PC 인터페이스, 레지스터 제어, 데이터 수집 및 저장, 장애 대응, 검증과 재현. 전체 FPGA RTL 설계 및 회로 사양은 별도 PL 프로젝트에 해당한다.
 
 ## 1. 개요 및 설계 목적
@@ -23,20 +23,26 @@
 flowchart LR
   subgraph PL[Zynq PL]
     AI[AD7768-4 입력 경로] --> ADC[ADC 기록 DMA]
-    AI --> DSP[AVG / CORDIC / PID / AO 처리]
-    DSP --> CTL[Control DMA 56B]
+    AI --> AVG[Main AVG]
+    AVG --> OFF[AI0~3 Offset 차감]
+    OFF --> DSP[CORDIC0/1 / PID / AO 처리]
+    AI --> RAW[CORDIC2 raw I/Q]
+    RAW --> DSP
+    OFF --> CTL[Control DMA 56B]
+    DSP --> CTL
     DSP --> DAC[AO 출력 경로]
   end
   subgraph PS[ZedBoard Linux PS]
     ADC --> IIO1[cf_axi_adc]
-    IIO1 --> AR[ad7768_recordd_v6]
+    IIO1 --> AR[ad7768_recordd_v6 / REC_avg]
     CTL --> IIO3[control_stream]
-    IIO3 --> CR[control_recordd_v2]
+    IIO3 --> CR[control_recordd_v3]
     AR --> AS[ADC Spill]
-    CR --> CS[Control Spill]
+    CR --> CA[Control REC_avg]
+    CA --> CS[Control Spill]
     CR --> MC[monitor client]
     AR --> AC[ADC stream client]
-    CR --> CC[Control record client]
+    CA --> CC[Control record client]
   end
   subgraph PC[PC / WSL Ubuntu]
     MC --> GUI[Qt GUI]
@@ -51,11 +57,15 @@ flowchart LR
     CL --> CF
     AF --> H[HDF5 ADC 그룹]
     CF --> J[HDF5 Control 그룹]
+    GUI --> SJ[세션 설정 JSON]
+    SJ --> HS[HDF5 Settings 그룹]
   end
   REG --> DSP
+  REG --> AVG
+  REG --> OFF
 ```
 
-위 그림은 논리적 데이터 흐름이다. FPGA 내부의 실제 탭 위치, 필터 지연, CDC/FIFO 및 ADC 기록 경로의 정확한 전처리 유무는 RTL 및 BD에서 별도로 확정해야 한다. `cf_axi_adc` 경로를 기존 GUI 명칭에 따라 Raw DMA Recording이라고 부르지만, 그 이름만으로 PL 내부의 무가공 입력이라고 단정하지 않는다.
+위 그림은 논리적 데이터 흐름이다. ADC Recording은 Main AVG 및 AI Offset을 통과하지 않는 독립 Full Stream 경로로 운용한다(사용자 확인). ADC DMA의 세부 전처리/실제 입력 주기 및 공통 BD 전체는 별도 원본을 기준으로 확인한다. Control AVG는 보정 후 값이며 CORDIC2의 raw I/Q는 보정 대상이 아니다.
 
 ### 2.1 인터페이스 및 장치
 
@@ -66,10 +76,10 @@ flowchart LR
 | 실기 장치 번호 | `/dev/iio:device1` | `/dev/iio:device3` |
 | 입력 Scan | 4 × `le:s24/32>>0` = 16B | 16 논리 채널, 56B |
 | 저장 Frame | 4 × int32 = 16B | 채널 선택에 따른 가변 크기 |
-| PS 프로세스 | `ad7768_recordd_v6` | `control_recordd_v2` |
+| PS 프로세스 | `ad7768_recordd_v6` | `control_recordd_v3` |
 | IIO 설정 | 기본 4096 scans, 4096 scans 읽기 | 128 scans, 32 scans 요청(1792B) |
-| PC 수신 | `ad7768_receiver_v11.py` | `control_receiver_v1.py` |
-| 기록 평균 | `REC_avg` | 추가 PS 평균 없음 |
+| PC 수신 | `ad7768_receiver_v11.py` | `control_receiver_v2.py` |
+| 기록 평균 | `REC_avg` (PS) | `Control_REC_avg` (PS, 기본 1) |
 | Spill 위치 | `/root/spill_*.bin` | `/root/control_spill/spill_control_*.bin` |
 
 IIO 번호는 등록 순서에 의존한다. Control 데몬은 name으로 검색하지만 ADC v6는 device1 경로를 고정 사용하고 name을 검증한다. 번호 변경 시 ADC 경로 확인이 필요하다. 제3 DMA `0x43000000`도 이전 열거 결과에 있었으나 이 백서의 두 기록 경로와 동일시하지 않는다.
@@ -103,7 +113,7 @@ Python 전체 프레임 해석: `struct.unpack_from('<6i4H2I4i', raw, offset)`. 
 
 - PHASE는 signed32 BAM(Binary Angle Measurement)이다. `phase_rad = phase_code * 2*pi / 2**32`.
 - AO0–3는 16-bit DAC 코드, AO4–5는 20-bit DAC 코드(저장 슬롯 32-bit)이다. AO 코드는 실제 아날로그 출력의 독립적인 전압 측정값이 아니다.
-- GUI의 Control 녹화는 PHASE0/1을 제외한 14개를 선택하도록 구성되어 있다. 데몬 및 CLI는 PHASE를 포함한 16개도 지원한다.
+- GUI의 Control 녹화는 PHASE0/1을 제외한 14개를 선택하도록 구성되어 있다. 데몬 및 CLI는 PHASE를 포함한 16개도 지원하지만 `rec_avg=1`에서만 허용된다.
 - CORDIC0/1은 평균화 I/Q, CORDIC2는 raw I/Q 경로로 설정 가능하다. 현 Control DMA에는 PHASE2 및 CORDIC2의 raw I/Q가 없다.
 
 ### 3.2 Control 선택 기록 ABI
@@ -122,7 +132,13 @@ Python 전체 프레임 해석: `struct.unpack_from('<6i4H2I4i', raw, offset)`. 
 
 ADC 입력 scan은 4채널 signed24를 32-bit 슬롯으로 전달한다. v6 소스는 signed24 값을 해석한 뒤 채널별 int64 누적 및 정수 나눗셈(`acc[ch] / REC_avg`, 0 방향 절삭)으로 평균화하고, 4개의 signed32 결과를 저장한다. ADC 채널 전역 ID는 HDF5 변환기에서 AI0–3에 0–3을 부여한다.
 
-입력 frame rate가 `f_adc_in`인 경우 연속 평균화의 이상적인 기록 frame rate는 `f_adc_in / REC_avg`이다. Control은 `f_control` 그대로 기록한다. 두 주파수의 실제 값 및 시간 정렬은 이번 시험으로 확정하지 않았다.
+입력 frame rate가 `f_adc_in`인 경우 연속 평균화의 이상적인 기록 frame rate는 `f_adc_in / REC_avg`이다. Control 기록 속도는 `f_control_in / Control_REC_avg`이다. 모니터링은 `f_control_in`의 전체 56B 프레임 경로를 유지한다. 두 주파수의 실제 값 및 시간 정렬은 이번 시험으로 확정하지 않았다.
+
+### 3.4 AI Offset 및 Control 기록 평균
+
+AI Offset은 Main AVG 출력 직후에서 signed32 count를 뺀다. signed33 차를 계산한 후 signed32 범위로 saturation하고, 별도의 파이프라인 레지스터를 추가하지 않는다. AXI shadow register는 초기 0이며 기존 APPLY toggle CDC를 통해 ADC clock domain의 active register에 반영된다. 보정 후 AVG0~3는 CORDIC0/1, PID2/3 General 입력 normalizer, Control DMA에 공통 사용된다. PID0/1은 Phase PID로 CORDIC 선택에 따라 간접 영향을 받을 수 있다. CORDIC2 raw 및 독립 ADC Recording은 변경되지 않는다. GUI나 HDF5에서 이미 보정된 AVG에 Offset을 다시 빼지 않는다.
+
+Control Recorder v3는 선택 채널의 연속 N개 입력 프레임을 non-overlapping block으로 평균한다. signed AVG/PID와 unsigned AO를 각각 올바르게 해석하여 int64 누적, 0 방향 정수 절삭 후 원래 자료형으로 저장한다. N=1은 기존 선택 기록과 동일한 방식으로 복사한다. 평균 처리된 프레임만 ring/ACK/Live/Spill로 전달한다. 네트워크 단절 사이에도 누적을 유지하고 새 세션에서 초기화한다. STOP 시 N개 미만인 마지막 블록은 폐기한다. PHASE 선택은 N=1만 허용한다. 세 평균(Main AVG, ADC REC_avg, Control REC_avg)은 서로 독립 설정이며 PS 기록 평균은 PL 제어 설정을 변경하지 않는다. 실제 PS 부하에 따른 장시간 성능은 별도 측정 대상이다.
 
 ## 4. PC GUI 제어 및 AXI 레지스터 인터페이스
 
@@ -138,6 +154,7 @@ BASE = `0x43C10000`. 전체 RTL 레지스터 맵이 아니라 현재 GUI의 쓰�
 | CORDIC0 X/Y | `0x018 / 0x01C` |
 | CORDIC1 X/Y | `0x020 / 0x024` |
 | CORDIC2 X/Y | `0x028 / 0x02C` |
+| AI0 / AI1 / AI2 / AI3 Offset | `0x030 / 0x034 / 0x038 / 0x03C` (signed32 count) |
 | PID0 CTRL / input select | `0x040 / 0x044` |
 | PID0 setpoint | `0x050` |
 | PID0 Kp / Ki / Kd | `0x054 / 0x058 / 0x05C` |
@@ -151,6 +168,8 @@ AO block offset: SOURCE `0x00`, MANUAL `0x04`, GAIN `0x08`, OFFSET `0x0C`, MIN `
 ### 4.2 수치 표현 및 운용 한계
 
 - 평균 설정 콤보는 index를 shift 레지스터에 기록하도록 설계되어 있다. UI 선택은 1, 2, 4, ... 1024 avg이다.
+- AI Vref 기본값 4 V, AI Offset 기본 입력값 0 V. `round(Offset_V * 2**23 / Vref)`를 signed32로 범위 검사하여 쓰고 마지막 APPLY로 반영한다. GUI 입력 초기값과 실제 적용된 레지스터는 동일하다고 가정하지 않는다.
+- AO FPGA 초기 DAC 코드는 16bit `0x8000`, 20bit `0x80000` midscale로 유지한다. GUI 기본 환산 범위 0~5 V와 실제 물리 출력은 구분한다.
 - GUI PID0 Setpoint는 rad → signed BAM32, Kp/Ki/Kd는 signed Q16.16으로 변환된다. 현재 UI 입력은 Phase0/1/2/OFF이므로 범용 PID 저장 구조와 별개로 **GUI의 설정 기능은 현재 phase-oriented PID0 인터페이스**이다. PID1–3의 기록 및 AO source 선택을 PID1–3 전체 설정 기능으로 해석하지 않는다.
 - AO 물리 환산은 `code_max=65535` 또는 `1048575`를 사용하여 min~max 범위를 선형 변환한다. AO gain은 Manual unity(raw 65536), PID raw 1(16bit) 또는 raw 16(20bit). 코드의 AO 연산 가정은 `(source * gain >> 16) + offset`이다.
 - AO min/max는 물리 환산 범위이며 하드웨어 안전 한계를 독립적으로 보장하지 않는다. 실제 회로와 장비의 허용 범위 확인 후 Apply 한다.
@@ -175,45 +194,25 @@ make -C /home/coolj/linux_adi M=/tmp/control_iio_build \
 
 Makefile의 핵심은 `obj-m += control_iio_stream.o`이다. 보드 배포 위치 `/root/control_iio_stream.ko`. `control-iio-stream.service`가 부팅 시 로드한다. 드라이버 서비스의 전체 실제 unit은 보드에서 회수하여 보존한다.
 
-### 5.2 Control 데몬 v2
+### 5.2 Control 데몬 v3
 
-`control_recordd_v2.c`는 `control_stream` IIO를 검색, 채널 전체 enable, buffer length 128, 32-frame 요청 단위로 읽고 complete frame 단위로 처리한다.
+`control_recordd_v3.c`는 `control_stream` IIO를 검색, 채널 전체 enable, buffer length 128, 32-frame 요청 단위로 읽고 complete frame 단위로 처리한다.
 
 - `/run/control_monitor.sock`: 모니터링 전용 Unix socket, 최대 4 클라이언트. 모니터링 전송은 비차단이며 느린 클라이언트의 데이터 손실을 허용하는 표시용 경로이다.
 - `/run/control_record.sock`: 기록 명령 및 데이터 전송용 socket. 기록 세션 한 개만 활성 상태로 관리한다.
 - `control_monitor_client_v1.py`: 모니터 socket 데이터를 SSH stdout으로 전달한다.
-- `control_record_client_v1.py`: 기록 socket과 SSH 사이의 메시지/ACK 연결 역할을 한다.
+- `control_record_client_v2.py`: 기록 socket과 SSH 사이의 메시지/ACK 연결 역할을 한다.
 - 기록 세션이 없더라도 IIO 수집과 모니터링은 계속된다. 정상 종료된 기록의 Spill 파일은 삭제되지 않는다.
 
-실제 보드에 등록한 v2 서비스의 기준 내용(기존 보관 파일의 `ExecStart=...v1`과 혼용 금지):
+실제 배포는 원래 v2 서비스 unit을 그대로 보존하고 `/etc/systemd/system/control-stream.service.d/override.conf`에서 ExecStart를 v3로 지정하는 방식이다.
 
 ```ini
-[Unit]
-Description=Control DMA Streaming and Recording Daemon
-After=control-iio-stream.service
-Requires=control-iio-stream.service
 [Service]
-Type=simple
-User=root
-WorkingDirectory=/root
-ExecStart=/root/control_recordd_v2
-Restart=on-failure
-RestartSec=2
-[Install]
-WantedBy=multi-user.target
+ExecStart=
+ExecStart=/root/control_recordd_v3
 ```
 
-보드 root shell에서 컴파일 및 등록하는 예(소스가 `/root`에 있을 때):
-
-```bash
-cd /root
-gcc -O2 -Wall -Wextra -o control_recordd_v2 control_recordd_v2.c
-systemctl daemon-reload
-systemctl enable --now control-stream.service
-systemctl status control-stream.service --no-pager
-```
-
-실행 중인 정상 서비스를 덮어쓰거나 재시작하는 것은 기록을 모두 종료한 유지보수 시간에만 한다. v2 서비스 enabled/active 로그 및 이후 실기 실행은 확인되었으나 이 서비스의 재부팅 직후 상태 출력은 별도 기록하지 않았다.
+컴파일, service restart, rollback 및 BOOT 배포 상세는 [빌드 매뉴얼](BUILD_AND_DEPLOY.md)을 참조한다. 2026-12-07 v3 컴파일 및 active/running, 기존 Monitor 56B 수신이 확인되었다. v3 전환 이후 별도 재부팅 테스트는 수행하지 않았다.
 
 ### 5.3 ADC Recorder v6
 
@@ -228,7 +227,7 @@ ADC Recorder v6는 4096-frame ring을 사용한다. 저장소 기본 `/root`. �
 | 항목 | ADC | Control |
 |---|---|---|
 | 전송 | SSH + board stream client | SSH + board record client |
-| Handshake | `AD7768IX` 기반 104B 헤더 | JSON schema-v2 header, packet framing |
+| Handshake | `AD7768IX` 기반 104B 헤더 | JSON schema-v2 header (rec_avg 포함), packet framing |
 | ACK | `ACKIDX00` + little endian uint64 next index | client를 통한 `A <next_index>` |
 | 세션 | run ID 및 session ID | run ID, session ID, start timestamp 및 layout |
 | Live rotation | 기본 60초 | 기본 60초 |
@@ -257,7 +256,7 @@ Ring은 4096 frames의 전환용 이력이며 장애 전체를 RAM에 담는 저
 ### 6.3 Sample Index 의미
 
 - ADC: averaged frame의 순번. 데몬 선행 수집으로 첫 PC 저장 index가 0보다 클 수 있다.
-- Control: 기록 세션 시작 시 0으로 초기화되는 선택 기록 frame의 순번.
+- Control: 기록 세션 시작 시 0으로 초기화되는 평균 후 선택 기록 frame의 순번.
 - 저장 구간은 `[first_sample_index, first_sample_index + num_frames)`로 표현한다.
 - 서로 다른 스트림의 index 숫자는 같은 물리 시각을 의미하지 않는다.
 - index 연속성은 Recorder가 받은 프레임 순서의 연속성 검사이다. FPGA에서 생성된 모든 샘플이 DMA로 수집되었는지 검증하려면 하드웨어 카운터/시퀀스 또는 별도 측정이 필요하다.
@@ -266,19 +265,19 @@ Ring은 4096 frames의 전환용 이력이며 장애 전체를 RAM에 담는 저
 
 ADC는 `record_YYYYMMDD_HHMMSS_NNNN.bin` 및 `.bin.meta`(key=value). Control은 `control_<run_id>_<session_id>_<first_index:016d>.bin` 및 JSON `.bin.meta`. 두 형식 모두 바이너리 내부에 메타데이터 헤더를 포함하지 않는 프레임 배열이다. Spill은 보드에서 별도 파일에 저장한다.
 
-ADC 메타데이터: run_id, session_id, first_sample_index, num_frames, rec_avg, frame_bytes. Control schema2는 추가로 stream_type, kind, start_timestamp_ns, channel_mask, sample_rate_hz, channels 배열을 갖는다. `start_timestamp_ns`는 데몬 CLOCK_REALTIME 기반 기록 시작 시각이며 첫 ADC/Control 하드웨어 샘플의 공통 타임스탬프가 아니다.
+ADC 메타데이터: run_id, session_id, first_sample_index, num_frames, rec_avg, frame_bytes. Control schema2는 `rec_avg`를 포함하고 추가로 stream_type, kind, start_timestamp_ns, channel_mask, sample_rate_hz, channels 배열을 갖는다. `start_timestamp_ns`는 데몬 CLOCK_REALTIME 기반 기록 시작 시각이며 첫 ADC/Control 하드웨어 샘플의 공통 타임스탬프가 아니다.
 
-후처리는 해당 run/session의 파일만 회수하고 Strict 재구성 후 HDF5에 담는다. HDF5 schema1에는 `/ADC`와 `/Control` 그룹, 채널별 dataset, 독립 uint64 `sample_index`, `source_metadata`, 원본 SHA-256 및 설정 관련 attributes가 포함된다. 알려진 rate를 전달할 때만 각 그룹의 첫 저장 frame 기준 `time_s`가 생성된다. HDF5 루트 `streams_synchronized=False`는 의도적인 표현이다. 세부 명령은 [복구 매뉴얼](SPILL_AND_DATA_CONVERSION.md)을 참고한다.
+후처리는 해당 run/session의 파일만 회수하고 Strict 재구성 후 HDF5에 담는다. GUI v5는 REC 시작 요청 시 각 저장 폴더에 `adc_settings_*.json` 또는 `control_settings_*.json`을 별도 생성한다. 마지막 성공한 GUI APPLY 기록, Vref/Offset, Main AVG, PID0, CORDIC, AO, 레지스터 및 기록 설정을 포함한다. 미설정/실패 후 불확실 값은 null이며 외부 devmem/보드 리셋은 추적하지 않는다. Recording 중 Apply/PID Reset은 비활성화한다. 변경 이력 추적은 제외한다. JSON은 run/session 자동 연결이 아닌 사용자 선택으로 대응한다. HDF5 schema1에는 `/ADC`와 `/Control` 그룹, 채널별 dataset, 독립 uint64 `sample_index`, `source_metadata`, 원본 SHA-256 및 설정 관련 attributes가 포함된다. 변환기 v3는 선택한 JSON을 `/Settings/ADC`, `/Settings/Control`에 보존하고 `rec_avg` 및 Control mask 일치 여부를 검증한다. 이전 Control metadata에 rec_avg가 없으면 1로 처리한다. 알려진 rate를 전달할 때만 각 그룹의 첫 저장 frame 기준 `time_s`가 생성된다. HDF5 루트 `streams_synchronized=False`는 의도적인 표현이다. 세부 명령은 [복구 매뉴얼](SPILL_AND_DATA_CONVERSION.md)을 참고한다.
 
 ## 8. 성능 및 저장 용량 산정
 
-기록 frame rate를 각각 `f_A`, `f_C`, Control 선택 폭을 `B_C`라고 두면:
+평균 후 기록 frame rate를 각각 `f_A`, `f_C`, 평균 전 Control frame rate를 `f_C_in`, Control 선택 폭을 `B_C`라고 두면:
 
 ```text
 ADC payload B/s       = 16 * f_A
 Control payload B/s   = B_C * f_C
 Total recording B/s   = 16*f_A + B_C*f_C
-Monitor payload B/s   = 56 * f_C (전체 프레임 전달 기준)
+Monitor payload B/s   = 56 * f_C_in (전체 프레임 전달 기준)
 Spill required bytes  = sum(record payload rate * outage seconds)
 ```
 
@@ -311,6 +310,26 @@ Control 재구성 SHA-256: `7707603cad6392aa169c6d0dab41c0416193f7a01a3e17b74f5d
 
 ADC run `20261202_063622_1759`, session 1: Live `[7616,165568)`, Spill `[165568,169536)`. 이 시험에서는 ADC Live가 한 파일이므로 ADC의 실제 연결 실패 및 재접속 시점을 독립적으로 입증하지 않는다. 이전 ADC 시험에서는 재접속 후 연속 index 복구를 확인했다. 0~7615 및 관측 마지막 이후의 ADC 프레임 존재 여부는 이 시험의 Strict 결과로 확정할 수 없다.
 
+### 9.1 2026-12-07 신규 실기 검증
+
+- FPGA AI Offset build: WNS +0.340 ns, TNS 0, WHS +0.014 ns, THS 0, WPWS +1.100 ns, TPWS 0. 타이밍 충족, bit/XSA 생성 성공.
+- `BOOT_ai_offset.BIN` 생성 및 `/boot/BOOT.BIN` 배포, SHA-256 일치 후 재부팅 성공. IIO device1/2/3 및 서비스 active 확인.
+- AI0 +100000 count 시험: AVG0 95608.88 → -4393.90, delta -100002.79. AVG1/2/3 delta -1.91/-50.08/+23.23. AI0 0으로 복원 명령 실행. AI1~3 개별 및 음수 입력, CORDIC/PID 내부 영향 실측은 별도 수행하지 않았다.
+- v2 Monitor 5초 71552 frames/4006912 B, v3 Monitor 5초 71296 frames/3992576 B, 둘 다 remainder 0. GUI v5 정상 작동 사용자 확인.
+
+| 항목 | Control REC_avg 1 | Control REC_avg 64 |
+|---|---:|---:|
+| run_id | `1796642979329966714_1393` | 동일 |
+| session_id | 1 | 2 |
+| 저장 frames | 147008 | 2308 |
+| frame bytes | 48 | 48 |
+| 예상 BIN bytes | 7056384 | 110784 |
+| mask | `0xFFCF` | `0xFFCF` |
+| rec_avg metadata | 1 | 64 |
+| GUI 설정 JSON | 생성 | 생성 |
+
+두 약 10초 실험에서 저장량은 약 1/63.7로 감소했다. 서로 다른 녹화 구간이므로 동일 입력 블록의 평균값을 직접 대조한 시험은 아니다. v3 동시 기록 시험은 사용자 판단에 따라 생략했으며, 최신 버전의 실제 Spill 복구/HDF5 변환은 아직 미실시이다. 12-02 실기 결과와 혼동하지 않는다.
+
 ## 10. 배포 및 Git 기준 버전
 
 ```text
@@ -322,18 +341,19 @@ AD7768_PID/
     SYSTEM_WHITEPAPER.md
     UI_USER_MANUAL.md
     SPILL_AND_DATA_CONVERSION.md
+    BUILD_AND_DEPLOY.md
   README.md
   .gitignore
 ```
 
 | 계층 | 기준 파일 |
 |---|---|
-| PC | `PIDctrl_recording_control_v1.py`, `PIDctrl.ui`, `ad7768_receiver_v11.py`, `ad7768_spill_fetch_v1.py`, `ad7768_reconstruct_v3.py`, `control_receiver_v1.py`, `control_spill_fetch_v1.py`, `control_reconstruct_v1.py`, `recordings_to_hdf5_v1.py` |
-| PS Recorder | `ad7768_recordd_v6.c`, `ad7768_stream_client_v4.c`, `control_recordd_v2.c`, `control_monitor_client_v1.py`, `control_record_client_v1.py` |
-| PS IIO 및 배포 | `control_iio_stream.c`, Makefile, DT 소스/DTB, `control-iio-stream.service`, 실제 v2 `control-stream.service` |
-| PL | 사용 중인 BOOT `BOOT_stream56.BIN` (`C:\hdl_clean\boot_test\BOOT_stream56.BIN`), 해당 RTL/BD/XDC/Tcl, FPGA 빌드 버전/설정 |
+| PC | `PIDctrl_recording_control_v5.py`, `PIDctrl_ai_offset_rec_avg.ui`, `ad7768_receiver_v11.py`, `ad7768_spill_fetch_v1.py`, `ad7768_reconstruct_v3.py`, `control_receiver_v2.py`, `control_spill_fetch_v2.py`, `control_reconstruct_v2.py`, `recordings_to_hdf5_v3.py` |
+| PS Recorder | `ad7768_recordd_v6.c`, `ad7768_stream_client_v4.c`, `control_recordd_v3.c`, `control_monitor_client_v1.py`, `control_record_client_v2.py` |
+| PS IIO 및 배포 | `control_iio_stream.c`, Makefile, DT 소스/DTB, `control-iio-stream.service`, 실제 v2 `control-stream.service` + v3 `override.conf` |
+| PL | 사용 중인 BOOT `BOOT_ai_offset.BIN` (`C:\hdl_clean\boot_test\BOOT_ai_offset.BIN`), 해당 RTL/BD/XDC/Tcl, FPGA 빌드 버전/설정 |
 
-커널 모듈, BOOT, bitstream 등 생성물은 Git release 또는 별도 버전 관리된 배포 번들에 보존 가능하다. 실제 보드의 unit 및 실행 파일은 재현을 위해 회수하고 해시 기록을 권장한다. 현 환경에서 전체 PL, DT, 드라이버 소스는 직접 열어 검증하지 못했으므로 해당 소스 자체를 백서가 대체하지 않는다.
+커널 모듈, BOOT, bitstream 등 생성물은 Git release 또는 별도 버전 관리된 배포 번들에 보존 가능하다. 실제 보드의 unit 및 실행 파일은 재현을 위해 회수하고 해시 기록을 권장한다. AI Offset RTL 4개 파일은 검토했지만 전체 PL, DT, 드라이버 소스는 제공되지 않았으므로 해당 소스 자체를 백서가 대체하지 않는다.
 
 WSL 환경 의존: `numpy`, `PySide6`, `pyqtgraph`, `h5py`, OpenSSH. 정확한 설치 버전은 현 venv에서 `python -m pip freeze`로 확보한다. SSH alias `ad7768` (root, port 2022 환경 기준)는 사용자 환경에서 설정한다. SSH private key, 실험 데이터, 내부 IP/credentials, `*:Zone.Identifier`, `.bak`, `__pycache__`, venv는 Git에 넣지 않는다.
 
@@ -353,6 +373,7 @@ WSL 환경 의존: `numpy`, `PySide6`, `pyqtgraph`, `h5py`, OpenSSH. 정확한 �
 ## 12. 근거 및 변경 이력
 
 - 2026-11-25 인계 문서 `zedboard_handoff_2026-11-25(1).md`: DMA/IIO 주소, 56B 확장, 모듈 빌드 및 당시 환경.
-- 직접 검토한 소스: `PIDctrl_recording_control_v1.py`, `PIDctrl(20261125-073719).ui`, `control_recordd_v2.c`, `control_monitor_client_v1.py`, `control_record_client_v1.py`, `control_receiver_v1.py`, ADC v6 소스 및 v11 receiver, 양쪽 Spill/재구성 스크립트, `recordings_to_hdf5_v1.py`.
-- 2026-12-02 사용자가 제공한 실제 WSL/ZedBoard 출력: 단독/동시 녹화, Control 장애 시험, 양쪽 복구 및 HDF5 원본 비교. 최신 로컬 UI의 글자 크기 조정 후 파일 자체는 재열람하지 않았으므로 Object Name은 검토한 UI 버전과 최신 GUI 소스를 기준으로 기술했다.
-- 문서 기준일 이후 파일 버전이나 PL 설정이 바뀌면 해당 ABI/명령/검증 표를 함께 업데이트한다.
+- 이전 백서 및 2026-12-02 사용자 실기 출력: 기존 v2/v1 조합의 단독/동시 기록, Control 네트워크 단절, 양쪽 복구 및 HDF5 비교.
+- 최신 소스: `ai_offset_avg_rtl.zip`의 RTL/BD 4개 파일, `system_project(9).tcl`, `control_recording_avg_upgrade.zip`의 v5 GUI/UI, v3 PS 및 변환기, v2 Control 도구, 기존 ADC v6/v11/v1/v3 소스.
+- 2026-12-07 사용자 실기 출력 및 12-08 사용자 확인: FPGA build/BOOT 및 AI0 시험, v3 전환, GUI 및 평균 기록, 정상 common 프로젝트 배치.
+- 문서 기준일 이후 파일 버전이나 PL 설정이 바뀌면 ABI/명령/검증 표를 함께 업데이트한다.
