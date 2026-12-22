@@ -1,6 +1,0 @@
-the_ROM_image:
-{
-[bootloader] ./fsbl.elf
-./system_top_stream56.bit
-./u-boot_zynq_zed.elf
-}
